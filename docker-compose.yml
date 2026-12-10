@@ -1,0 +1,19 @@
+services:
+  bot:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN:-}
+      API_ID: ${API_ID:-}
+      API_HASH: ${API_HASH:-}
+      PUBLIC_URL: ${PUBLIC_URL:-}
+    volumes:
+      - data:/data
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 1G
+volumes:
+  data
