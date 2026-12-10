@@ -13,6 +13,7 @@ logging.basicConfig(level=logging.INFO)
 ADMIN = 671292689
 ROOT = Path('/data'); ROOT.mkdir(exist_ok=True)
 FILES = ROOT / 'files'; FILES.mkdir(exist_ok=True)
+TMP = ROOT / 'tmp'                  # فایل‌های موقت (thumbnail) - در هر شروع پاک می‌شود
 LIMIT = 2000 * 1024 * 1024          # سقف هر فایل / هر تورنت
 RESERVE = 256 * 1024 * 1024         # فضای آزاد که همیشه باید باقی بماند
 MAX_QUEUE = 20                      # حداکثر کارهای منتظر در صف
@@ -32,6 +33,7 @@ AUDIO_EXT = {'.mp3', '.m4a', '.flac', '.wav', '.ogg', '.opus', '.aac', '.wma'}
 
 QUEUE = None        # در main ساخته می‌شود
 slot_cv = None      # در main ساخته می‌شود
+media_sem = None    # در main ساخته می‌شود (فقط یک ffmpeg/ffprobe همزمان)
 active = 0          # تعداد کارهای در حال اجرا
 bg = set()
 client = None
@@ -226,6 +228,7 @@ def cleanup(job_dir):
     except OSError: pass
 
 def purge_orphans():
+    shutil.rmtree(TMP, ignore_errors=True)
     known = indexed()
     for p in list(FILES.iterdir()):
         if p.is_dir(): cleanup(p)
@@ -269,7 +272,7 @@ HELP = ('🤖 ربات خصوصی انتقال فایل\n'
         'عملیات همزمان: تعداد کارهایی که هم‌زمان اجرا می‌شوند از تنظیمات قابل تغییر است؛ بقیه در صف می‌مانند. '
         'اگر مصرف رم از آستانه بیشتر شود یا فضای دیسک کم شود، هشدار همراه دکمهٔ لغو برای هر کار ارسال می‌شود.\n'
         'حالت خروجی link: ذخیره و لینک مستقیم؛ telegram: ارسال تلگرام؛ both: هر دو.\n'
-        'نوع ارسال به تلگرام: فایل / ویدیو / موزیک / خودکار (بر اساس پسوند).\n'
+        'نوع ارسال به تلگرام: فایل / ویدیو / موزیک / خودکار (بر اساس پسوند). ویدیوها با پیش‌نمایش و مدت زمان ارسال می‌شوند.\n'
         'اگر «پرسیدن موتور» روشن باشد، برای هر تورنت/مگنت انتخاب aria2 یا qBittorrent پرسیده می‌شود؛ '
         'در غیر این صورت موتور پیش‌فرض خودکار استفاده می‌شود.\n'
         'سقف هر فایل و مجموع هر تورنت ۲۰۰۰ MiB، مشروط به فضای آزاد (فضای کارهای همزمان هم حساب می‌شود). '
@@ -483,24 +486,63 @@ async def torrent(source, folder, job, chosen):
             except asyncio.TimeoutError:
                 proc.kill(); await proc.wait()
 
-# ---------------------------------------------------------------- ارسال به تلگرام
-async def probe(p):
+# ---------------------------------------------------------------- ffprobe / ffmpeg (سبک و یک‌به‌یک)
+def _low_priority():
+    try: os.nice(10)
+    except Exception: pass
+
+async def _run_media(args, timeout, capture=False):
+    """اجرای ffprobe/ffmpeg با اولویت پایین؛ هنگام لغو یا تایم‌اوت حتماً بسته می‌شود."""
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
-            'ffprobe', '-v', 'error', '-select_streams', 'v:0',
-            '-show_entries', 'stream=width,height:format=duration', '-of', 'json', str(p),
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-        out, _ = await asyncio.wait_for(proc.communicate(), 20)
-        d = json.loads(out)
-        return {'duration': int(float(d['format']['duration'])),
-                'width': int(d['streams'][0]['width']), 'height': int(d['streams'][0]['height'])}
-    except Exception:
+            *args, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE if capture else asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL, preexec_fn=_low_priority)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        return out if proc.returncode == 0 else None
+    finally:
         if proc and proc.returncode is None:
             try: proc.kill()
             except Exception: pass
+            try: await proc.wait()
+            except Exception: pass
+
+async def probe(p):
+    try:
+        out = await _run_media(
+            ['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+             '-show_entries', 'stream=width,height:format=duration', '-of', 'json', str(p)],
+            30, capture=True)
+        if not out: return {}
+        d = json.loads(out)
+        return {'duration': int(float(d['format']['duration'])),
+                'width': int(d['streams'][0]['width']), 'height': int(d['streams'][0]['height'])}
+    except asyncio.CancelledError:
+        raise
+    except Exception:
         return {}
 
+async def make_thumb(p, duration):
+    """یک فریم کوچک (حداکثر 320px) از ویدیو می‌گیرد؛ در صورت هر مشکلی None برمی‌گرداند."""
+    TMP.mkdir(parents=True, exist_ok=True)
+    out = TMP / (secrets.token_hex(6) + '.jpg')
+    ss = max(0, min(int(duration or 0) // 10, 60))
+    try:
+        await _run_media(
+            ['ffmpeg', '-nostdin', '-v', 'error', '-ss', str(ss), '-i', str(p),
+             '-frames:v', '1', '-vf', 'scale=320:-2', '-q:v', '5', '-y', str(out)], 60)
+        if out.exists() and 0 < out.stat().st_size < 200 * 1024:
+            return out
+    except asyncio.CancelledError:
+        out.unlink(missing_ok=True)
+        raise
+    except Exception:
+        pass
+    out.unlink(missing_ok=True)
+    return None
+
+# ---------------------------------------------------------------- ارسال به تلگرام
 def kind_for(p, sendas):
     ext = p.suffix.lower()
     if sendas == 'video': return 'video' if ext in VIDEO_EXT else 'document'
@@ -514,14 +556,20 @@ async def send_file(job, p, cb):
     chat = job.message.chat.id
     kind = kind_for(p, job.sendas)
     if kind == 'video':
+        thumb = None
         try:
-            meta = await probe(p)
+            async with media_sem:
+                meta = await probe(p)
+                thumb = await make_thumb(p, meta.get('duration', 0))
+            if thumb: meta['thumb'] = str(thumb)
             return await client.send_video(chat, str(p), caption=p.name, supports_streaming=True,
                                            progress=cb, **meta)
         except asyncio.CancelledError:
             raise
         except Exception as e:
             logging.error('send_video failed (%s); fallback to document', type(e).__name__)
+        finally:
+            if thumb: thumb.unlink(missing_ok=True)
     elif kind == 'audio':
         try:
             return await client.send_audio(chat, str(p), caption=p.name, progress=cb)
@@ -891,9 +939,10 @@ async def connect():
             await asyncio.sleep(60)
 
 async def main():
-    global QUEUE, slot_cv
+    global QUEUE, slot_cv, media_sem
     QUEUE = asyncio.Queue()
     slot_cv = asyncio.Condition()
+    media_sem = asyncio.Semaphore(1)
     # حذف فایل‌های ناقص کارهای قطع‌شده؛ فایل‌های ایندکس‌شده حفظ می‌شوند.
     purge_orphans()
     app = web.Application()
